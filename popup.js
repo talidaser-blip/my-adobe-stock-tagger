@@ -38,6 +38,7 @@ runBtn.addEventListener("click", async () => {
   chrome.scripting.executeScript({
     target: { tabId: tab.id },
     func: async (key, shouldMarkAi) => {
+      const REQUEST_TIMEOUT_MS = 90000;
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       const isStopped = async () => {
         const res = await chrome.storage.local.get(["stopRequested"]);
@@ -139,10 +140,14 @@ runBtn.addEventListener("click", async () => {
       ]);
 
       const FREE_VISION_MODELS = [
-        "openrouter/free"
+        { id: "google/gemma-4-26b-a4b-it:free", disableReasoning: true },
+        { id: "google/gemma-4-31b-it:free", disableReasoning: true },
+        { id: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", disableReasoning: false },
+        { id: "nvidia/nemotron-3.5-super-vl:free", disableReasoning: false }
       ];
 
       let processedCount = 0;
+      const usedModels = new Set();
 
       for (let i = 0; i < selectedImgs.length; i++) {
         if (await isStopped()) {
@@ -170,15 +175,52 @@ runBtn.addEventListener("click", async () => {
 2. "keywords": Array of 54 single lowercase English search words (no phrases, no hyphens, no duplicates). First 10 words must be the most important core subjects. Strictly NO trash/AI words (overlayeffect, visual, designconcept, concept, shot, ai, generated, render).
 3. "category": Integer: 6 or 12 for portraits/people, 2 for interiors/architecture, 5 for nature/landscapes, 7 for food, default 6.`;
 
-        let rawContent = null;
-        let lastError = "";
+        let parsed = null;
+        let usedModel = "";
+        const errors = [];
 
-        for (const modelId of FREE_VISION_MODELS) {
+        for (const modelCfg of FREE_VISION_MODELS) {
           if (await isStopped()) {
             return `Остановлено! Успешно заполнено фото: ${processedCount} из ${selectedImgs.length}.`;
           }
 
+          const controller = new AbortController();
+          let finished = false;
+          let abortedByTimeout = false;
+          let abortedByUser = false;
+
+          const timeoutId = setTimeout(() => {
+            if (!finished) {
+              abortedByTimeout = true;
+              controller.abort();
+            }
+          }, REQUEST_TIMEOUT_MS);
+
+          const stopWatcher = setInterval(async () => {
+            if (!finished && (await isStopped())) {
+              abortedByUser = true;
+              controller.abort();
+            }
+          }, 500);
+
           try {
+            const bodyObj = {
+              model: modelCfg.id,
+              messages: [
+                {
+                  role: "user",
+                  content: [
+                    { type: "text", text: prompt },
+                    { type: "image_url", image_url: { url: base64Image } }
+                  ]
+                }
+              ],
+              temperature: 0.25
+            };
+            if (modelCfg.disableReasoning) {
+              bodyObj.reasoning = { enabled: false };
+            }
+
             const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
               method: "POST",
               headers: {
@@ -187,42 +229,85 @@ runBtn.addEventListener("click", async () => {
                 "HTTP-Referer": "https://contributor.stock.adobe.com",
                 "X-Title": "My Fast Adobe Stock Tagger"
               },
-              body: JSON.stringify({
-                model: modelId,
-                messages: [
-                  {
-                    role: "user",
-                    content: [
-                      { type: "text", text: prompt },
-                      { type: "image_url", image_url: { url: base64Image } }
-                    ]
-                  }
-                ],
-                temperature: 0.25
-              })
+              body: JSON.stringify(bodyObj),
+              signal: controller.signal
             });
 
-            const data = await response.json();
-            if (response.ok && data.choices?.[0]?.message?.content) {
-              rawContent = data.choices[0].message.content;
-              break;
+            const rawBody = await response.text();
+            let data = null;
+            try {
+              data = rawBody ? JSON.parse(rawBody) : null;
+            } catch {
+              data = null;
+            }
+
+            if (response.ok) {
+              const rawMsg = data?.choices?.[0]?.message?.content;
+              const textContent = typeof rawMsg === "string"
+                ? rawMsg
+                : Array.isArray(rawMsg)
+                  ? rawMsg.map((p) => p?.text || "").join("")
+                  : "";
+
+              if (!textContent) {
+                errors.push(`${modelCfg.id}: пустой ответ модели`);
+                continue;
+              }
+
+              const cleaned = textContent
+                .replace(/\x60{3}json\s*/gi, "")
+                .replace(/\x60{3}/g, "")
+                .trim();
+              const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+              if (!jsonMatch) {
+                errors.push(`${modelCfg.id}: ответ без JSON`);
+                continue;
+              }
+
+              try {
+                const candidate = JSON.parse(jsonMatch[0]);
+                if (candidate && (candidate.title || Array.isArray(candidate.keywords))) {
+                  parsed = candidate;
+                  usedModel = modelCfg.id;
+                  break;
+                }
+                errors.push(`${modelCfg.id}: пустой JSON`);
+              } catch (parseErr) {
+                errors.push(`${modelCfg.id}: битый JSON (${parseErr.message})`);
+              }
             } else {
-              lastError = `${modelId}: ${data.error?.message || response.status}`;
+              const apiMsg = String(data?.error?.message || rawBody.slice(0, 120) || response.status)
+                .replace(/\s+/g, " ")
+                .trim();
+              errors.push(`${modelCfg.id} (${response.status}): ${apiMsg}`);
+
+              if (response.status === 401 || response.status === 403 || /user not found/i.test(apiMsg)) {
+                return `Ошибка ключа OpenRouter (${response.status}: ${apiMsg}). Проверьте ключ sk-or-v1-...`;
+              }
+              if (response.status === 429 && /per-day|free-models-per-day|daily/i.test(apiMsg)) {
+                return `Исчерпан дневной лимит бесплатных запросов OpenRouter (429: ${apiMsg}).`;
+              }
             }
           } catch (err) {
-            lastError = `${modelId}: ${err.message}`;
+            if (abortedByUser) {
+              return `Остановлено! Успешно заполнено фото: ${processedCount} из ${selectedImgs.length}.`;
+            }
+            if (abortedByTimeout) {
+              errors.push(`${modelCfg.id}: таймаут ${REQUEST_TIMEOUT_MS / 1000} сек`);
+            } else {
+              errors.push(`${modelCfg.id}: ${err.message}`);
+            }
+          } finally {
+            finished = true;
+            clearTimeout(timeoutId);
+            clearInterval(stopWatcher);
           }
         }
 
-        if (!rawContent) {
-          return `Ошибка на фото ${i + 1}: не удалось получить ответ (${lastError}). Проверьте ключ sk-or-v1-...`;
+        if (!parsed) {
+          return `Ошибка на фото ${i + 1}: ${errors.join(" | ")}`;
         }
-
-        const jsonMatch = rawContent.match(/\{[\s\S]*\}/);
-        if (!jsonMatch) {
-          return `Ошибка разбора ответа на фото ${i + 1}, попробуйте запустить ещё раз.`;
-        }
-        const parsed = JSON.parse(jsonMatch[0]);
+        usedModels.add(usedModel);
 
         const rightTextareas = Array.from(document.querySelectorAll("textarea")).filter((ta) => {
           const r = ta.getBoundingClientRect();
@@ -309,7 +394,7 @@ runBtn.addEventListener("click", async () => {
         }
       }
 
-      return `Готово! Быстро заполнено фото: ${processedCount} из ${selectedImgs.length} (Title + 49 слов + категория + галочки AI).`;
+      return `Готово! Заполнено фото: ${processedCount} из ${selectedImgs.length} (Title + 49 слов + категория + галочки AI). Модели: ${Array.from(usedModels).join(", ")}.`;
     },
     args: [apiKey, markAi]
   }, (results) => {
